@@ -1,0 +1,12 @@
+.env
+.venv/
+node_modules/
+data/*.sqlite3*
+data/datasets/
+data/imports/
+frontend/dist/
+__pycache__/
+*.pyc
+.DS_Store
+data/videos/
+data/cards/
