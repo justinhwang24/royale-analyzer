@@ -19,6 +19,14 @@ NEXT_TOP, NEXT_BOTTOM = 172.0, 265.0
 # clock digits row (right side of the panel, under "Time left:")
 CLOCK_BOX = (734.0, 305.0, 886.0, 362.0)
 CLOCK_LABEL = (742.0, 285.0, 880.0, 312.0)
+# elixir bars (reference px): fill runs from ELIXIR_X[0] (0 elixir) to ELIXIR_X[1] (10); centre row of each bar
+ELIXIR_X = (80.2, 856.9)
+ELIXIR_TOP_Y = 107.4  # from the panel top (top player), moves with top_dy
+ELIXIR_BOTTOM_Y = 78.2  # from the panel bottom (bottom player), moves with bottom_dy
+# The top HUD (opponent hand + clock) and the bottom hand move vertically between devices (status-bar / home-indicator
+# safe areas) and views (a live battle has no opponent hand, so its clock sits ~150 px higher). Layout.top_dy / bottom_dy
+# (reference px) are found per video by scan.calibrate_hud.
+LIVE_HUD_DY = -150.0
 # arena (reference px, panel-relative x; y measured from the panel bottom)
 TILE_W, TILE_H = 43.8, 35.5
 ARENA_X0 = 52.3  # x of tile column 0's left edge
@@ -37,6 +45,9 @@ class Layout:
     ax0: float = 0.0  # video x of the arena's left edge (tile x = 0)
     ay0: float = 0.0  # video y of the arena's bottom edge (tile y = 0); y grows downwards on screen
     notes: list[str] = field(default_factory=list)
+    top_dy: float = 0.0  # vertical shift of the top HUD (opponent hand, clock), reference px
+    bottom_dy: float = 0.0  # vertical shift of the bottom hand, reference px
+    elixir_dy: tuple[float, float] = (0.0, 0.0)  # (top, bottom) shift of the elixir bars, reference px (scan.fit_elixir_rows)
 
     def __post_init__(self):
         s = self.s
@@ -55,21 +66,28 @@ class Layout:
         s = self.s
         if slot == "next":
             x = self.x0 + NEXT_X * s
-            y = NEXT_TOP * s if player == "top" else self.height - NEXT_BOTTOM * s
+            y = (NEXT_TOP + self.top_dy) * s if player == "top" else self.height - (NEXT_BOTTOM - self.bottom_dy) * s
             return x, y, NEXT_SCALE
         x = self.x0 + (SLOT_X0 + SLOT_PITCH * int(slot)) * s
-        y = HAND_EDGE * s if player == "top" else self.height - (HAND_EDGE + CARD_H) * s
+        y = (HAND_EDGE + self.top_dy) * s if player == "top" else self.height - (HAND_EDGE + CARD_H - self.bottom_dy) * s
         return x, y, 1.0
 
-    def clock_box(self) -> tuple[int, int, int, int]:
+    def elixir_row(self, player: str) -> tuple[int, float, float]:
+        """(video y of the bar's centre row, x of 0 elixir, x of 10 elixir)."""
         s = self.s
-        x1, y1, x2, y2 = CLOCK_BOX
-        return int(self.x0 + x1 * s), int(y1 * s), int(min(self.width, self.x0 + x2 * s)), int(y2 * s)
+        y = (ELIXIR_TOP_Y + self.top_dy + self.elixir_dy[0]) * s if player == "top" else self.height - (ELIXIR_BOTTOM_Y - self.bottom_dy - self.elixir_dy[1]) * s
+        return int(round(y)), self.x0 + ELIXIR_X[0] * s, self.x0 + ELIXIR_X[1] * s
 
-    def label_box(self) -> tuple[int, int, int, int]:
-        s = self.s
+    def clock_box(self, dy: float = 0.0) -> tuple[int, int, int, int]:
+        """Clock digits box, shifted by top_dy plus dy (reference px)."""
+        s, dy = self.s, dy + self.top_dy
+        x1, y1, x2, y2 = CLOCK_BOX
+        return int(self.x0 + x1 * s), int(max(0.0, (y1 + dy) * s)), int(min(self.width, self.x0 + x2 * s)), int(max(1.0, (y2 + dy) * s))
+
+    def label_box(self, dy: float = 0.0) -> tuple[int, int, int, int]:
+        s, dy = self.s, dy + self.top_dy
         x1, y1, x2, y2 = CLOCK_LABEL
-        return int(self.x0 + x1 * s), int(y1 * s), int(min(self.width, self.x0 + x2 * s)), int(y2 * s)
+        return int(self.x0 + x1 * s), int(max(0.0, (y1 + dy) * s)), int(min(self.width, self.x0 + x2 * s)), int(max(1.0, (y2 + dy) * s))
 
     # ---- arena ----------------------------------------------------------------------------------------------
     def to_tile(self, px: float, py: float) -> tuple[float, float]:
@@ -87,11 +105,12 @@ class Layout:
     def scaled(self, f: float) -> "Layout":
         """The same layout for frames resized by factor f."""
         return Layout(round(self.width * f), round(self.height * f), self.x0 * f, self.pw * f, self.tile_w * f, self.tile_h * f,
-                      self.ax0 * f, self.ay0 * f, list(self.notes))
+                      self.ax0 * f, self.ay0 * f, list(self.notes), self.top_dy, self.bottom_dy, self.elixir_dy)
 
     def to_dict(self) -> dict:
         return {"width": self.width, "height": self.height, "panel_x0": round(self.x0, 1), "panel_width": round(self.pw, 1),
-                "tile_px": [round(self.tile_w, 2), round(self.tile_h, 2)], "arena_origin_px": [round(self.ax0, 1), round(self.ay0, 1)], "notes": self.notes}
+                "tile_px": [round(self.tile_w, 2), round(self.tile_h, 2)], "arena_origin_px": [round(self.ax0, 1), round(self.ay0, 1)], "notes": self.notes,
+                "hud_offsets_ref_px": [self.top_dy, self.bottom_dy]}
 
 
 def detect_panel(frames_gray: list[np.ndarray]) -> tuple[float, float]:

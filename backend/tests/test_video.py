@@ -136,3 +136,176 @@ def test_real_recording():
     assert {"pekka", "hog-rider", "electro-wizard", "tesla"} <= {k.removesuffix("-ev1").removesuffix("-hero") for k in decks[1]}
     sides = [e["side"] for e in p["events"]]
     assert sides.count("team") >= 30 and sides.count("opponent") >= 16
+
+
+def test_hud_offsets_move_the_top_hud_and_bottom_hand():
+    lay, moved = Layout(884, 1920, 0.0, 884.0), Layout(884, 1920, 0.0, 884.0, top_dy=52.0, bottom_dy=-20.0)
+    d = 52.0 * lay.s
+    assert moved.clock_box()[1] - lay.clock_box()[1] == pytest.approx(d, abs=1)
+    assert moved.slot_box("top", 2)[1] - lay.slot_box("top", 2)[1] == pytest.approx(d)
+    assert moved.slot_box("top", "next")[1] - lay.slot_box("top", "next")[1] == pytest.approx(d)
+    assert moved.slot_box("bottom", 0)[1] - lay.slot_box("bottom", 0)[1] == pytest.approx(-20.0 * lay.s)
+    assert moved.slot_box("top", 0)[0] == lay.slot_box("top", 0)[0]  # x never moves
+    half = moved.scaled(0.5)
+    assert half.slot_box("top", 1)[1] == pytest.approx(moved.slot_box("top", 1)[1] / 2)  # offsets survive scaling
+    assert moved.to_dict()["hud_offsets_ref_px"] == [52.0, -20.0]
+
+
+@pytest.mark.skipif(not os.environ.get("RFA_VIDEO_TESTS") or not (ROOT / "data/videos/clash-royale.mp4").exists(),
+                    reason="set RFA_VIDEO_TESTS=1 and put the sample recording at data/videos/clash-royale.mp4")
+def test_replay_recording_is_not_mistaken_for_a_live_battle():
+    from rfa.video.frames import probe
+    from rfa.video.scan import calibrate_hud
+
+    p = ROOT / "data/videos/clash-royale.mp4"
+    h = calibrate_hud(p, probe(p))
+    assert h.kind == "replay" and (h.x0, h.pw) == (97.0, 886.0) and abs(h.top_dy) <= 8
+
+
+def test_cycle_check_matches_the_deal_model():
+    from rfa.video.events import cycle_feasible
+
+    seq = DECK_B[:4] + DECK_B[4:] + DECK_B[:2]  # every card once, then the first two come back round
+    assert cycle_feasible(seq, DECK_B)
+    assert not cycle_feasible(["knight", "archers", "knight"], DECK_B)  # replayed before 4 others
+    assert not cycle_feasible(["giant"], DECK_B)  # not in the deck
+    assert cycle_feasible(["knight-ev1", "archers"], DECK_B)  # forms count as the same card
+    assert not cycle_feasible(["knight"], DECK_B, frozenset({"knight"}))  # never in the opening hand
+
+
+def test_enforce_cycle_prefers_the_hand_slot_reading_and_drops_only_unseen_plays():
+    from rfa.video.events import enforce_cycle
+
+    def P(card, t, conf=1.0, alt=None, hidden=False):
+        return Play("bottom", card, t, t, conf, [], alt=alt, hidden=hidden)
+
+    seq = ["knight", "archers", "fireball", "hog-rider"]
+    plays = [P(c, i) for i, c in enumerate(seq)]
+    plays.append(P("knight", 4, 0.5, alt="skeletons"))  # knight can't be back after only 3 other plays
+    plays.append(P("archers", 5, 0.6, hidden=True))  # inferred-only, and archers isn't back yet either
+    out, notes = enforce_cycle(plays, {"bottom": DECK_B, "top": DECK_T})
+    assert [q.card for q in out] == seq + ["skeletons"] and notes and "corrected" in notes[0]
+    assert "hand-slot reading" in out[-1].evidence[-1] and out[-1].confidence == 0.5
+    ok = [P(c, i) for i, c in enumerate(seq)]
+    assert enforce_cycle(ok, {"bottom": DECK_B})[0] == ok  # untouched when already consistent
+
+
+def test_hand_readings_survive_short_clock_dropouts_but_not_menus():
+    from types import SimpleNamespace
+
+    from rfa.video.scan import _blank_outside_battle
+
+    ck = object()
+    clocks = [None, ck, None, None, ck] + [None] * 50 + [ck, None]  # 0.2 s dropout, then a 5 s menu, then the end
+    sc = SimpleNamespace(clocks=clocks, times=[i / 10 for i in range(len(clocks))],
+                         hands={"bottom": {0: [("knight", 0.9)] * len(clocks)}})
+    _blank_outside_battle(sc, max_gap_s=4.0)
+    got = [k for k, _ in sc.hands["bottom"][0]]
+    assert got[:5] == [None, "knight", "knight", "knight", "knight"]
+    assert set(got[5:55]) == {None} and got[55] == "knight" and got[56] is None
+
+
+def test_elixir_drops_finds_spends_and_ignores_glitches():
+    from rfa.video.events import elixir_drops
+
+    T = [i / 10 for i in range(100)]
+    E = [min(10.0, 4 + t / 2.8) for t in T]  # regenerating
+    for i in range(40, 100):
+        E[i] -= 3  # a 3-elixir play at t=4.0
+    for i in range(70, 100):
+        E[i] -= 1  # 1-elixir spend at t=7.0
+    E[20] = 0.5  # one-frame glitch ("Elixir bank is full" text over the bar)
+    E[55] = None  # unreadable frame
+    got = elixir_drops(T, E)
+    assert [round(t) for t, _ in got] == [4, 7]
+    assert abs(got[0][1] - 3) < 0.3 and abs(got[1][1] - 1) < 0.3
+
+
+def test_abilities_need_an_unexplained_drop_and_the_unit_on_the_field():
+    from types import SimpleNamespace
+
+    from rfa.video.events import detect_abilities
+
+    T = [i / 10 for i in range(200)]
+    E = [5.0] * 200
+    for i in range(50, 200):
+        E[i] -= 4  # t=5.0: Archer Queen played (explained by the play)
+    for i in range(100, 200):
+        E[i] -= 1  # t=10.0: nothing played, hand unchanged -> ability
+    hands = {s: [("knight", 0.9)] * 200 for s in (0, 1, 2, 3)}
+    sc = SimpleNamespace(times=T, elixir={"bottom": E, "top": [None] * 200}, hands={"bottom": hands, "top": hands})
+    tm = SimpleNamespace(game=lambda t: t + 2)
+    q = Play("bottom", "archer-queen", 5.0, 7.0, 1.0)
+    got = detect_abilities(sc, tm, [q], {"bottom": ["archer-queen"]})
+    assert [(a.player, round(a.video_t), a.cards) for a in got] == [("bottom", 10, ["archer-queen"])]
+    assert detect_abilities(sc, tm, [], {"bottom": ["archer-queen"]}) == []  # never played: not on the field
+    assert detect_abilities(sc, tm, [q], {"bottom": []}) == []  # no ability card in the deck
+
+
+def test_elixir_bar_reading():
+    import numpy as np
+
+    from rfa.video.layout import Layout
+    from rfa.video.scan import read_elixir
+
+    lay = Layout(886, 1920, 0.0, 886.0)
+    y, x0, x1 = lay.elixir_row("bottom")
+    f = np.zeros((1920, 886, 3), np.uint8)
+    f[:, :] = (105, 60, 41)  # BGR dark blue track
+    full = int(x0 + 0.62 * (x1 - x0))
+    f[y - 3:y + 4, int(x0):full] = (233, 49, 227)  # magenta fill: 6.2 elixir
+    f[y - 3:y + 4, full:full + 20] = (147, 90, 90)  # lavender part-filled segment
+    v = read_elixir(f, lay, "bottom")
+    assert v is not None and abs(v - (6.2 + 20 * 10 / (x1 - x0))) < 0.15
+    f[y - 3:y + 4, :] = (105, 60, 41)
+    assert read_elixir(f, lay, "bottom") == 0.0
+
+
+def test_payload_carries_levels_and_ability_events():
+    from types import SimpleNamespace
+
+    from rfa.video.events import Ability
+    from rfa.video.pipeline import build_payload
+
+    tm = SimpleNamespace(first_game=0.0, last_game=60.0, jumps=[], anchors=[(0.0, 0.0), (60.0, 60.0)])
+    plays = [Play("bottom", "knight", 5.0, 5.0, 1.0, cell=(9, 10), placement_conf=0.9, placement_how="x")]
+    ab = [Ability("top", 20.0, 20.0, ["mini-pekka-hero"], 1.0)]
+    p = build_payload(plays, {"bottom": DECK_B, "top": DECK_T}, tm, {}, "v.mp4", "ab" * 20, {"bottom": 11, "top": 12}, [], ab,
+                      {"bottom": True, "top": True})
+    assert {d["level"] for d in p["battle"]["team"]["players"][0]["deck"]} == {11}
+    assert p["battle"]["opponent"]["players"][0]["tower_card"]["level"] == 12
+    e = next(e for e in p["events"] if e["kind"] == "activate_ability")
+    assert e["side"] == "opponent" and e["ability_source_candidates"] == ["mini-pekka-hero"] and e["replay_tick_20hz"] == 400
+    assert any("Levels read" in c for c in p["video"]["caveats"])
+
+
+def test_video_sync_finds_where_the_simulation_leaves_the_recording():
+    from rfa.engine.reconstruct import video_sync
+
+    def frame(tick, my_right):  # reviewed = bottom player, mirrored sim: screen right = sim x < 9
+        return {"tick": tick, "ents": [{"k": 3, "t": 0, "x": 3.5, "y": 6.5, "hp": my_right}, {"k": 3, "t": 0, "x": 14.5, "y": 6.5, "hp": 3052},
+                                       {"k": 3, "t": 1, "x": 3.5, "y": 25.5, "hp": 3052}, {"k": 3, "t": 1, "x": 14.5, "y": 25.5, "hp": 3052}]}
+
+    frames = [frame(t, 3052 if t < 800 else 2000) for t in range(0, 1400, 10)]
+    real = [[g, {"bottom": {"king": None, "left": 3052, "right": 3052}, "top": {"king": None, "left": 3052, "right": 3052}}] for g in range(5, 70, 5)]
+    real[3][1]["top"]["left"] = 1000  # one misread label must not count
+    vs = video_sync({"video": {"tower_hp": real}}, frames, 0, True)
+    assert vs["diverged_at_s"] == 40 and vs["matched_until_s"] == 35
+    assert vs["first_difference"] == {"tower": "your right", "real_hp": 3052, "sim_hp": 2000}
+    assert video_sync({}, frames, 0, True) is None
+
+
+def test_tower_forcing_uses_only_readings_a_neighbour_confirms():
+    from rfa.engine.reconstruct import steady_tower_readings, sync_from_corrections
+
+    real = [[g, {"bottom": {"king": None, "left": 3052, "right": 3052}, "top": {"left": 3052, "right": hp}}]
+            for g, hp in ((3, 3052), (6, 1200), (9, 3052), (12, 2500), (15, 2480))]
+    f = steady_tower_readings(real)
+    assert f[60]["bottom"] == {"left": 3052, "right": 3052} and "king" not in f[60]["bottom"]
+    assert "right" not in f[120]["top"]  # the lone 1200 is a misread
+    assert f[240]["top"]["right"] == 2500 and f[300]["top"]["right"] == 2480
+    log = [{"tick": 400, "tower": "opponent right", "sim_hp": 2900, "real_hp": 3052},
+           {"tick": 800, "tower": "your left", "sim_hp": 100, "real_hp": 900}]
+    vs = sync_from_corrections(log, 5)
+    assert vs["diverged_at_s"] == 40 and vs["corrections"] == 2 and vs["first_difference"]["tower"] == "your left"
+    assert sync_from_corrections(log[:1], 5)["diverged_at_s"] is None

@@ -101,7 +101,7 @@ def read_clock(digits_bgr: np.ndarray, label_bgr: np.ndarray | None = None) -> C
         srt = np.sort(d)
         second = next((x for x, lab in zip(srt, labels[np.argsort(d)]) if lab != labels[i]), 1.0)
         conf = min(conf, float(second - d[i]))
-        if d[i] > 0.33:
+        if d[i] > 0.40:  # glyph rendering varies with sub-pixel position at ~450 px panel width
             return None
         digits.append(int(labels[i]))
     m, s1, s2 = digits

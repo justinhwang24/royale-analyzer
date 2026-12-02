@@ -62,7 +62,7 @@ class Outcome:
 class _Run:
     def __init__(self, rec: Reconstruction, dec: Decision, cand: Candidate, seed: int, horizon: int, rs, ghost_items):
         self.rec, self.dec, self.cand, self.rs = rec, dec, cand, rs
-        self.b = simcompat.Battle(rec.names)
+        self.b = simcompat.acquire(rec.names)  # reused battles: load() replaces the whole state
         self.b.load(dec.blob)
         self.SUB = rs.SUBTILE_PER_MILLITILE
         self.end_tick = dec.d + DELAY + horizon
@@ -189,78 +189,90 @@ def _ghost_items(rec: Reconstruction, d: int):
 def run_candidates(rec: Reconstruction, dec: Decision, cands: list[Candidate], policy: Policy, k: int = 4, horizon: int = 400,
                    seed: int = 0, progress=None) -> dict[str, list[Outcome]]:
     """Lockstep rollouts for every (candidate, seed). Returns outcomes per candidate id (ordered by seed index)."""
-    if dec.blob is None:
-        raise ValueError("decision has no simulator snapshot")
+    return run_many(rec, [(dec, cands, seed)], policy, k, horizon, progress)[0]
+
+
+def run_many(rec: Reconstruction, jobs: list[tuple[Decision, list[Candidate], int]], policy: Policy, k: int = 4, horizon: int = 400,
+             progress=None) -> list[dict[str, list[Outcome]]]:
+    """Rollouts for several decisions at once: every (decision, candidate, seed) run advances in lockstep, so the
+    policy is asked once per decision step for all of them (one big batch instead of many small ones). Each run is
+    independent and seeded exactly as if its decision were evaluated alone."""
+    for dec, _, _ in jobs:
+        if dec.blob is None:
+            raise ValueError("decision has no simulator snapshot")
     rs = simcompat.royalesim()
-    T = tables()
-    ghost = _ghost_items(rec, dec.d)
-    runs: list[tuple[Candidate, int, _Run]] = []
-    for ci, cand in enumerate(cands):
-        for si in range(k):
-            runs.append((cand, si, _Run(rec, dec, cand, seed * 1000 + si, horizon, rs, ghost)))
-    last = dec.d + DELAY + horizon
+    tables()
+    runs: list[tuple[int, Candidate, int, _Run]] = []
+    for ji, (dec, cands, seed) in enumerate(jobs):
+        ghost = _ghost_items(rec, dec.d)
+        for cand in cands:
+            for si in range(k):
+                runs.append((ji, cand, si, _Run(rec, dec, cand, seed * 1000 + si, horizon, rs, ghost)))
+    span = DELAY + horizon
     pending_cmd: dict[int, object] = {}
-    for t in range(dec.d, last):
-        # --- decisions (model continuation) --------------------------------------------------------------
-        want, obs_list = [], []
-        for idx, (cand, si, run) in enumerate(runs):
-            if run.done:
-                continue
-            cmd = None
-            if run.deferred is not None:
-                cmd, run.deferred = run.deferred, None
-                pending_cmd[idx] = cmd
-                continue
-            if t == dec.d:
-                if cand.kind == "card":
-                    pending_cmd[idx] = run.issue_card(cand.slot, cand.cell)
-                    run.history.append((t, 0, cand.card, rec.my_forms.get(cand.card, 0) if rec.my_forms.get(cand.card) == 2 else _form_from_snap(dec, rec, cand.slot), cand.cell[0] * 1000 + 500, cand.cell[1] * 1000 + 500))
-                elif cand.kind == "ability":
-                    pending_cmd[idx] = (0, 4 + cand.slot, 0, 0)
-                continue
-            if (t - dec.d) % DECISION_TICKS != 0:
-                continue
-            snap, st = _snapshot(run.b, run.ef, run.SUB, rec.utypes)
-            if st["game_over"]:
-                run.done = True
-                continue
-            me = st["players"][0]
-            if me["pending"]:
-                continue
-            can = any(c * 1000 <= me["elixir_milli"] for c in me["hand_costs"]) or any(r[0] and r[2] * 1000 <= me["elixir_milli"] for r in me["abilities"])
-            if not can:
-                continue
-            obs = build_obs(snap, rec.names, rec.my_forms, run.history, list(me["hand_costs"]))
-            want.append((idx, snap, st))
-            obs_list.append(obs)
-        if obs_list:
-            outs = policy.infer(obs_list)
-            for (idx, snap, st), o in zip(want, outs):
-                cand, si, run = runs[idx]
-                kind, i, cell = policy.sample(o, run.rng)
-                if kind == "card":
-                    legal = run.legal_cells(i, o.cell_prob[i])
-                    if not legal:
-                        continue
-                    ps = np.array([p for _, p in legal], np.float64)
-                    c = legal[int(run.rng.choice(len(legal), p=ps / ps.sum()))][0]
-                    pending_cmd[idx] = run.issue_card(i, (c % CELL_W, c // CELL_W))
-                    nm = rec.names[st["players"][0]["hand"][i]]
-                    run.history.append((t, 0, nm, run.play_form(st["players"][0], st["players"][0]["hand"][i], nm), (c % CELL_W) * 1000 + 500, (c // CELL_W) * 1000 + 500))
-                elif kind == "ability":
-                    if st["players"][0]["abilities"][i][0]:
-                        pending_cmd[idx] = (0, 4 + i, 0, 0)
-        # --- advance every run one tick -------------------------------------------------------------------
-        for idx, (cand, si, run) in enumerate(runs):
-            if run.done:
-                continue
-            run.tick_step(t, pending_cmd.pop(idx, None))
-        if progress:
-            progress(t - dec.d, last - dec.d)
-    out: dict[str, list[Outcome]] = {c.cid: [] for c in cands}
-    for cand, si, run in runs:
-        out[cand.cid].append(run.finish())
-    return out
+    try:
+        for r in range(span):
+            # --- decisions (model continuation) --------------------------------------------------------------
+            want, obs_list = [], []
+            for idx, (ji, cand, si, run) in enumerate(runs):
+                if run.done:
+                    continue
+                if run.deferred is not None:
+                    pending_cmd[idx], run.deferred = run.deferred, None
+                    continue
+                t = run.dec.d + r
+                if r == 0:
+                    if cand.kind == "card":
+                        pending_cmd[idx] = run.issue_card(cand.slot, cand.cell)
+                        form = rec.my_forms.get(cand.card, 0) if rec.my_forms.get(cand.card) == 2 else _form_from_snap(run.dec, rec, cand.slot)
+                        run.history.append((t, 0, cand.card, form, cand.cell[0] * 1000 + 500, cand.cell[1] * 1000 + 500))
+                    elif cand.kind == "ability":
+                        pending_cmd[idx] = (0, 4 + cand.slot, 0, 0)
+                    continue
+                if r % DECISION_TICKS != 0:
+                    continue
+                snap, st = _snapshot(run.b, run.ef, run.SUB, rec.utypes)
+                if st["game_over"]:
+                    run.done = True
+                    continue
+                me = st["players"][0]
+                if me["pending"]:
+                    continue
+                can = any(c * 1000 <= me["elixir_milli"] for c in me["hand_costs"]) or any(a[0] and a[2] * 1000 <= me["elixir_milli"] for a in me["abilities"])
+                if not can:
+                    continue
+                want.append((idx, snap, st, t))
+                obs_list.append(build_obs(snap, rec.names, rec.my_forms, run.history, list(me["hand_costs"])))
+            if obs_list:
+                outs = policy.infer(obs_list)
+                for (idx, snap, st, t), o in zip(want, outs):
+                    ji, cand, si, run = runs[idx]
+                    kind, i, cell = policy.sample(o, run.rng)
+                    if kind == "card":
+                        legal = run.legal_cells(i, o.cell_prob[i])
+                        if not legal:
+                            continue
+                        ps = np.array([p for _, p in legal], np.float64)
+                        c = legal[int(run.rng.choice(len(legal), p=ps / ps.sum()))][0]
+                        pending_cmd[idx] = run.issue_card(i, (c % CELL_W, c // CELL_W))
+                        nm = rec.names[st["players"][0]["hand"][i]]
+                        run.history.append((t, 0, nm, run.play_form(st["players"][0], st["players"][0]["hand"][i], nm), (c % CELL_W) * 1000 + 500, (c // CELL_W) * 1000 + 500))
+                    elif kind == "ability":
+                        if st["players"][0]["abilities"][i][0]:
+                            pending_cmd[idx] = (0, 4 + i, 0, 0)
+            # --- advance every run one tick -------------------------------------------------------------------
+            for idx, (ji, cand, si, run) in enumerate(runs):
+                if not run.done:
+                    run.tick_step(run.dec.d + r, pending_cmd.pop(idx, None))
+            if progress:
+                progress(r, span)
+        out: list[dict[str, list[Outcome]]] = [{c.cid: [] for c in cands} for _, cands, _ in jobs]
+        for ji, cand, si, run in runs:
+            out[ji][cand.cid].append(run.finish())
+        return out
+    finally:
+        for _, _, _, run in runs:
+            simcompat.release(run.b, rec.names)
 
 
 def _form_from_snap(dec: Decision, rec: Reconstruction, slot: int) -> int:

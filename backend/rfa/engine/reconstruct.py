@@ -29,6 +29,7 @@ from .simcompat import UnsupportedReplay
 WAIT_EVERY = 10
 MAX_TICKS = 7200
 MAX_RETRY = 60
+ABILITY_RETRY = 20  # an ability that isn't ready within 1 s (its unit died earlier here) is dropped, not left blocking card plays
 START_ELIXIR = 6000
 ABILITY_SLOT = 4
 DELAY = COMMAND_DELAY_TICKS
@@ -106,6 +107,123 @@ def frame_of(snap: dict, st: dict, names: list[str], utypes: list[str]) -> dict:
             "p": [{"elixir": p["elixir_milli"] / 1000, "towers": list(p["tower_hp"]), "crowns": p.get("crowns", 0),
                    "hand": [names[h] for h in p["hand"][:4] if 0 <= h < len(names)], "next": names[p["next_card"]] if 0 <= p["next_card"] < len(names) else None}
                   for p in pl], "ot": bool(snap["overtime"])}
+
+
+def video_sync(p: dict, frames: list[dict], side: int, mirrored: bool) -> dict | None:
+    """Compare the simulated tower hit points with the ones read from the screen recording (video payloads only).
+    The first moment they stay apart is where the reconstruction stops matching the real game: after it, the board
+    the analysis evaluates is not the one the player saw."""
+    real = ((p.get("video") or {}).get("tower_hp")) or []
+    if not real or not frames:
+        return None
+    me, opp = ("bottom", "top") if side == 0 else ("top", "bottom")
+    ticks = [f["tick"] for f in frames]
+
+    def sim_at(g: float) -> dict:
+        f = frames[min(range(len(ticks)), key=lambda i: abs(ticks[i] - g * 20))]
+        out = {me: {"king": 0, "left": 0, "right": 0}, opp: {"king": 0, "left": 0, "right": 0}}
+        for e in f["ents"]:
+            if e["k"] not in (2, 3):
+                continue
+            sx = 18 - e["x"] if mirrored else e["x"]  # screen column (the recording's left/right)
+            who = me if e["t"] == 0 else opp
+            out[who]["king" if e["k"] == 2 else ("left" if sx < 9 else "right")] = e["hp"]
+        return out
+
+    checked, bad = 0, []
+    for g, r in real:
+        sm = sim_at(g)
+        worst = None
+        for who in (me, opp):
+            for t, hp in (r.get(who) or {}).items():
+                if hp is None:
+                    continue
+                checked += 1
+                d = abs(hp - sm[who][t])
+                if d > 300 and (worst is None or d > worst[0]):
+                    worst = (d, who, t, hp, sm[who][t])
+        bad.append((g, worst))
+    div = None
+    for i, (g, w) in enumerate(bad):  # two samples in a row: one misread label doesn't count
+        if w and i + 1 < len(bad) and bad[i + 1][1]:
+            div = i
+            break
+    out = {"checked": checked, "samples": len(bad), "diverged_at_s": None, "matched_until_s": bad[-1][0] if bad else None}
+    if div is not None:
+        g, (d, who, t, hp, simhp) = bad[div]
+        out.update(diverged_at_s=g, matched_until_s=bad[div - 1][0] if div else 0.0,
+                   first_difference={"tower": f"{'your' if who == me else 'opponent'} {t}", "real_hp": hp, "sim_hp": simhp})
+    return out
+
+
+def steady_tower_readings(real: list) -> dict[int, dict]:
+    """Real tower HP samples -> {tick: {player: {tower: hp}}}, keeping a reading only when a neighbouring sample agrees
+    (within 60 HP): one misread label must not move the simulation."""
+    out: dict[int, dict] = {}
+    for i, (g, r) in enumerate(real):
+        for who, towers in (r or {}).items():
+            for t, hp in (towers or {}).items():
+                if hp is None:
+                    continue
+                near = [real[j][1].get(who, {}).get(t) for j in (i - 1, i + 1) if 0 <= j < len(real)]
+                if any(v is not None and abs(v - hp) <= 60 for v in near):
+                    out.setdefault(int(round(g * 20)), {}).setdefault(who, {})[t] = hp
+    return out
+
+
+def force_towers(b, rs, want: dict, me: str, opp: str, mirrored: bool, tick: int) -> list[dict]:
+    """Set the simulated towers to the hit points read from the recording (when they differ by more than 100).
+    The snapshot is plain JSON with a self-check hash, which load() reports when it doesn't match; the edited
+    snapshot is re-sealed with that hash. Destroyed towers are left alone (nothing to restore them from)."""
+    import re  # noqa: PLC0415
+
+    s = json.loads(bytes(b.save()))
+    E = s["ents"]
+    per_tile = rs.SUBTILE_PER_MILLITILE * 1000
+    log = []
+    for pi, who in ((0, me), (1, opp)):
+        real = want.get(who) or {}
+        for ref in s["towers"][pi]:
+            i = ref["index"]
+            # a destroyed tower's slot gets reused by later units: only a live slot of the same generation is the tower
+            if E["generation"][i] != ref["generation"] or not E["alive"][i] or E["hp"][i] <= 0 or not str(E["kind"][i]).endswith("Tower"):
+                continue
+            if E["kind"][i] == "KingTower":
+                name = "king"
+            else:
+                tx = E["pos"][i]["x"] / per_tile
+                name = "left" if ((18 - tx) if mirrored else tx) < 9 else "right"
+            hp = real.get(name)
+            if hp is None or abs(hp - E["hp"][i]) <= 100:
+                continue
+            new = int(max(1, min(hp, E["max_hp"][i])))
+            log.append({"tick": tick, "tower": f"{'your' if pi == 0 else 'opponent'} {name}", "sim_hp": int(E["hp"][i]), "real_hp": int(hp)})
+            E["hp"][i] = new
+            if name == "king" and new < E["max_hp"][i] and not s["king_active"][pi]:
+                s["king_active"][pi] = True  # a damaged King Tower is awake in the real game
+    if not log:
+        return []
+    blob = json.dumps(s).encode()
+    try:
+        b.load(blob)
+    except ValueError as e:
+        m = re.search(r"rebuilt 0x([0-9a-f]+)", str(e))
+        if not m:
+            raise
+        s["state_hash"] = int(m.group(1), 16)
+        b.load(json.dumps(s).encode())
+    return log
+
+
+def sync_from_corrections(log: list[dict], n_samples: int) -> dict:
+    """With tower forcing on, the first correction of more than 300 HP marks where the simulation had left the game."""
+    big = [c for c in log if abs(c["real_hp"] - c["sim_hp"]) > 300]
+    out = {"checked": n_samples, "samples": n_samples, "diverged_at_s": None, "matched_until_s": None, "corrections": len(log)}
+    if big:
+        c = big[0]
+        out.update(diverged_at_s=c["tick"] / 20, matched_until_s=c["tick"] / 20,
+                   first_difference={"tower": c["tower"], "real_hp": c["real_hp"], "sim_hp": c["sim_hp"]})
+    return out
 
 
 def plan_command(rs, b, SUB, names, NAME_OF, key_of, team, x, pl, stats):
@@ -212,6 +330,9 @@ def reconstruct(payload_text: str, side: int, blob_ticks: Collection[int] | None
     try:
         pr = prepare(p)
     except Exception as e:
+        if "出牌序列与采集牌组不相容" in str(e):  # the adapter's "play sequence incompatible with the deck" check
+            raise ReplayError("replay could not be prepared: one player's sequence of card plays doesn't fit their deck's card cycle "
+                              "(a card played again too soon), so a play was probably misread or missed") from e
         raise ReplayError(f"replay could not be prepared ({type(e).__name__}): the deck or an action is not supported by the card data") from e
     b_ = p["battle"]
     sides = {0: b_["team"]["players"][0], 1: b_["opponent"]["players"][0]}
@@ -293,7 +414,14 @@ def reconstruct(payload_text: str, side: int, blob_ticks: Collection[int] | None
     queue = [c.deque(), c.deque()]
     snaps_open: dict[int, Decision] = {}
     end_tick = MAX_TICKS
+    # video reviews: keep the towers on the hit points the recording shows (the fights in between are simulated)
+    real_hp = ((p.get("video") or {}).get("tower_hp")) or []
+    force_at = steady_tower_readings(real_hp) if real_hp else {}
+    me_v, opp_v = ("bottom", "top") if side == 0 else ("top", "bottom")
+    corrections: list[dict] = []
     for tick in range(end_tick + 1):
+        if tick in force_at:
+            corrections += force_towers(b, rs, force_at[tick], me_v, opp_v, me_owner == 1, tick)
         snap = st_now = None
         if tick % WAIT_EVERY == 0 or tick in decision_kind:
             snap, st_now = _snapshot(b, ef, SUB, utypes)
@@ -313,7 +441,7 @@ def reconstruct(payload_text: str, side: int, blob_ticks: Collection[int] | None
         cmds, meta = [], []
         st_cmd = json.loads(b.state_json()) if queue[0] or queue[1] else None
         for team in (0, 1):
-            while queue[team] and tick - queue[team][0][0] > MAX_RETRY:
+            while queue[team] and tick - queue[team][0][0] > (MAX_RETRY if queue[team][0][1][0] == "card" else ABILITY_RETRY):
                 _, x_ = queue[team].popleft()
                 stats["dropped_" + x_[0]] += 1
                 dropped.append({"tick": tick, "team": team, "kind": x_[0], "card": NAME_OF.get(int(x_[5])) if x_[0] == "card" and x_[5] is not None else None})
@@ -373,6 +501,8 @@ def reconstruct(payload_text: str, side: int, blob_ticks: Collection[int] | None
         "sequence_matches": seq_ok, "plays_missing": missing, "dropped": dropped[:20], "first_dropped_tick": trust_until,
         "crowns_match_real": crowns_match, "stats": dict(stats), "notes": list(b.notes),
         "deal_is_inferred": True,
+        "video_sync": sync_from_corrections(corrections, len(real_hp)) if force_at else video_sync(p, frames, side, mirrored),
+        "tower_corrections": corrections,
         "grade": "exact" if (seq_ok and missing == 0 and crowns_match) else ("partial" if seq_ok and missing <= 2 else "diverged"),
     }
     # decision lookups: history slice is applied lazily by the caller (command tick <= d)

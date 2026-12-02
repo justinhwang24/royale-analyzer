@@ -20,9 +20,11 @@ function interp(pts: [number, number][], v: number, from: 0 | 1): number {
 export const gameToVideo = (m: VideoMeta, gameS: number) => interp(m.anchors, gameS, 1);
 export const videoToGame = (m: VideoMeta, videoS: number) => interp(m.anchors, videoS, 0);
 
-export interface Focus { tick: number; n: number; mode?: "before" | "watch" | "after" }
+export interface Focus { tick: number; n: number }
 
-const BEFORE = 0.4, AFTER = 1.2, WATCH_LEAD = 3, WATCH_TAIL = 2.5;
+const LEAD = 0.4; // a selected play opens just before the card lands
+const SHOW_BEFORE = 3, SHOW_AFTER = 2; // the suggestion is drawn this long around the play
+const JUMP = 5;
 
 /**
  * The real recording with the engine's suggestion drawn on top of the frame.
@@ -33,41 +35,33 @@ const BEFORE = 0.4, AFTER = 1.2, WATCH_LEAD = 3, WATCH_TAIL = 2.5;
 export function VideoBoard({ rid, meta, mirrored, moment, focus, onTick }:
   { rid: number; meta: VideoMeta; mirrored: boolean; moment: Moment | undefined; focus: Focus | null; onTick: (tick: number) => void }) {
   const ref = useRef<HTMLVideoElement>(null);
-  const stopAt = useRef<number | null>(null);
-  const pending = useRef<{ t: number; play: boolean } | null>(null); // seek requested before the video had loaded
+  const pending = useRef<number | null>(null); // seek requested before the video had loaded
   const [t, setT] = useState(0);
   const [dur, setDur] = useState(0);
   const [playing, setPlaying] = useState(false);
-  const [rate, setRate] = useState(1);
   const [failed, setFailed] = useState<string | null>(null);
   const L = meta.layout;
   const [tw, th] = L.tile_px;
   const [ox, oy] = L.arena_origin_px;
 
   const momentT = moment ? gameToVideo(meta, moment.land / 20) : null;
-  const go = (videoS: number, play = false, until: number | null = null) => {
+  const go = (videoS: number) => {
     const v = ref.current; if (!v) return;
-    stopAt.current = until;
-    if (v.readyState < 1) { pending.current = { t: videoS, play }; return; } // the load algorithm would reset currentTime
+    if (v.readyState < 1) { pending.current = videoS; return; } // the load algorithm would reset currentTime
     v.currentTime = Math.max(0, Math.min(v.duration || videoS, videoS));
-    if (play) void v.play(); else v.pause();
   };
+  const toggle = () => { const v = ref.current; if (!v) return; if (v.paused) void v.play(); else v.pause(); };
+  const jump = (dt: number) => go((ref.current?.currentTime ?? t) + dt);
 
   useEffect(() => {
     if (!focus) return;
-    const vt = gameToVideo(meta, focus.tick / 20);
-    const mode = focus.mode ?? "before";
-    if (mode === "before") go(vt - BEFORE);
-    else if (mode === "after") go(vt + AFTER);
-    else go(vt - WATCH_LEAD, true, vt + WATCH_TAIL);
+    ref.current?.pause();
+    go(gameToVideo(meta, focus.tick / 20) - LEAD);
   }, [focus]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => { if (ref.current) ref.current.playbackRate = rate; }, [rate]);
 
   const onTime = () => {
     const v = ref.current; if (!v) return;
     setT(v.currentTime);
-    if (stopAt.current != null && v.currentTime >= stopAt.current) { v.pause(); stopAt.current = null; }
     onTick(Math.max(0, Math.round(videoToGame(meta, v.currentTime) * 20)));
   };
 
@@ -77,7 +71,7 @@ export function VideoBoard({ rid, meta, mirrored, moment, focus, onTick }:
     return [ox + (col + 0.5) * tw, oy - (row + 0.5) * th];
   };
   // show the suggestion around the moment it is about (just before your card lands until shortly after)
-  const near = momentT != null && t >= momentT - WATCH_LEAD - 0.1 && t <= momentT + AFTER + 0.6;
+  const near = momentT != null && t >= momentT - SHOW_BEFORE && t <= momentT + SHOW_AFTER;
   const act = moment?.actual, rec = moment?.recommended;
   const recDiffers = !!rec && !rec.is_actual;
 
@@ -86,13 +80,13 @@ export function VideoBoard({ rid, meta, mirrored, moment, focus, onTick }:
 
   return (
     <div>
-      <div className="vboard" style={{ aspectRatio: `${cropW} / ${L.height}` }}>
+      <div className="vboard" style={{ aspectRatio: `${cropW} / ${L.height}`, cursor: "pointer" }} onClick={toggle} title={playing ? "Click to pause" : "Click to play"}>
         <div className="vinner" style={{ width: `${(L.width / cropW) * 100}%`, left: `${(-cropX / cropW) * 100}%` }}>
           <video ref={ref} src={`/api/replays/${rid}/video`} preload="auto" playsInline muted
             onTimeUpdate={onTime} onSeeked={onTime} onLoadedMetadata={e => {
-              const v = e.currentTarget; setDur(v.duration); v.playbackRate = rate;
+              const v = e.currentTarget; setDur(v.duration);
               const p = pending.current; pending.current = null;
-              if (p) { v.currentTime = Math.max(0, Math.min(v.duration, p.t)); if (p.play) void v.play(); }
+              if (p != null) v.currentTime = Math.max(0, Math.min(v.duration, p));
             }}
             onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
             onError={() => setFailed("The original video couldn't be loaded (moved or deleted from data/videos/, or the browser can't decode it).")} />
@@ -116,19 +110,16 @@ export function VideoBoard({ rid, meta, mirrored, moment, focus, onTick }:
             {recDiffers && rec?.type === "card" && !rec.cell && <Banner w={L.width} y={oy - 17.6 * th} text={`Better: ${short(rec)}`} />}
           </svg>}
         </div>
+        {!playing && <div className="vplay">▶ click to play</div>}
       </div>
       {failed && <div className="banner err small" style={{ marginTop: 8 }}>{failed}</div>}
       <div className="controls">
-        <button className="primary" onClick={() => { const v = ref.current; if (!v) return; stopAt.current = null; if (v.paused) void v.play(); else v.pause(); }} style={{ width: 44 }}>{playing ? "❚❚" : "▶"}</button>
+        <button className="small" onClick={() => jump(-JUMP)} title="Back 5 seconds">−5s</button>
+        <button className="primary small" onClick={toggle} style={{ width: 40 }}>{playing ? "❚❚" : "▶"}</button>
+        <button className="small" onClick={() => jump(JUMP)} title="Forward 5 seconds">+5s</button>
         <input type="range" min={0} max={dur || 1} step={0.05} value={t} onChange={e => go(+e.target.value)} />
         <span className="mono small dim" style={{ minWidth: 34 }}>{mmss(t)}</span>
-        <select value={rate} onChange={e => setRate(+e.target.value)}>{[0.25, 0.5, 1, 2].map(x => <option key={x} value={x}>{x}×</option>)}</select>
       </div>
-      {moment && momentT != null && <div className="row" style={{ gap: 6, marginTop: 8 }}>
-        <button className="ghost small" onClick={() => go(momentT - BEFORE)}>⏮ Just before</button>
-        <button className="small" onClick={() => { setRate(0.5); go(momentT - WATCH_LEAD, true, momentT + WATCH_TAIL); }}>▶ Watch it slowly</button>
-        <button className="ghost small" onClick={() => go(momentT + AFTER)}>After ⏭</button>
-      </div>}
     </div>
   );
 }

@@ -90,7 +90,7 @@ class Matcher:
     def rank_fast(self, gray: np.ndarray, x: float, y: float, size: float = 1.0, keys=None, top: int = 3, shortlist: int = 8):
         """All-card search: coarse pass at half resolution, single scale, then the full scorer on a shortlist."""
         keys = keys or self.keys
-        if self.card_px >= 90:  # coarse pass at half resolution; small frames are already cheap enough
+        if self.card_px >= 40:  # coarse pass at half resolution (3x faster, same shortlist at ~55 px cards)
             f = 0.5
             small = cv2.resize(gray, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
             half = Matcher.__new__(Matcher)

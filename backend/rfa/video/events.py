@@ -14,6 +14,7 @@ Game time comes from the battle clock: the display drops to d at elapsed = 180 -
 from __future__ import annotations
 
 import bisect
+import itertools
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,6 +40,8 @@ class Play:
     cell: tuple[int, int] | None = None  # (col from screen left, row from the bottom player's back line)
     placement_conf: float = 0.0
     placement_how: str = ""
+    alt: str | None = None  # the hand-slot reading, when it disagreed with the cycle reading that was used
+    hidden: bool = False  # inferred from the card cycle only; never seen leaving a hand slot
 
 
 class TimeMap:
@@ -204,9 +207,170 @@ def extract_plays(sc: Scan, tm: TimeMap) -> list[Play]:
                 card, conf = None, 0.0
             if e["hidden"]:
                 conf = min(conf, 0.6)
-            plays.append(Play(p, card, t_play, tm.game(t_play), conf, ev))
+            alt = slot_card if slot_card and cyc and base_key(cyc) != base_key(slot_card) else None
+            plays.append(Play(p, card, t_play, tm.game(t_play), conf, ev, alt=alt, hidden=bool(e["hidden"]) and slot_card is None))
     plays.sort(key=lambda q: q.video_t)
     return plays
+
+
+# ---- card-cycle consistency -------------------------------------------------------------------------------------
+# Clash Royale deals 4 cards from the 8-card deck; a played card goes to the back of a 4-card queue and the queue's
+# front comes into the hand. The replay parser rejects a game whose play sequence no deal can produce, so a misread
+# play must be fixed here. Same model as FirstLight_CR's royaleapi_replay._random_compatible_cycle.
+
+def cycle_feasible(cards: list[str | None], deck: list[str], omitted: frozenset[str] = frozenset()) -> bool:
+    """Can some opening hand + queue order produce this play sequence? omitted: cards never in the opening hand."""
+    deck_b = list(dict.fromkeys(base_key(k) for k in deck))
+    if len(deck_b) != 8:
+        return True  # incomplete deck: nothing to check against
+    seq = [base_key(c) for c in cards if c]
+    if not seq:
+        return True
+    if any(c not in deck_b for c in seq):
+        return False
+    eligible = [c for c in deck_b if c not in omitted]
+    if seq[0] not in eligible:
+        return False
+    for others in itertools.combinations([c for c in eligible if c != seq[0]], 3):
+        opening = {seq[0], *others}
+        for order in itertools.permutations([c for c in deck_b if c not in opening]):
+            hand, queue = set(opening), list(order)
+            for c in seq:
+                if c not in hand:
+                    break
+                hand.remove(c)
+                hand.add(queue.pop(0))
+                queue.append(c)
+            else:
+                return True
+    return False
+
+
+def enforce_cycle(plays: list[Play], decks: dict, omitted: dict | None = None, max_cost: float = 5.0) -> tuple[list[Play], list[str]]:
+    """Make each player's sequence fit the card cycle with the cheapest edits: use the hand-slot reading where the two
+    readings disagreed (cost 1), or drop a play that was only inferred and never seen (cost 1.5). Returns (plays, notes)."""
+    omitted = omitted or {}
+    notes: list[str] = []
+    out = list(plays)
+    for p in PLAYERS:
+        mine = [q for q in out if q.player == p]
+        deck, om = decks.get(p, []), frozenset(omitted.get(p, ()))
+        if cycle_feasible([q.card for q in mine], deck, om):
+            continue
+        # editable plays, least trustworthy first; 'alt' = use the hand-slot reading, 'drop' = only for inferred plays
+        cost = {"alt": 1.0, "drop": 1.5}
+        flex = sorted([i for i, q in enumerate(mine) if q.alt or q.hidden], key=lambda i: mine[i].confidence)[:12]
+        opts = {i: [o for o, ok in (("alt", bool(mine[i].alt)), ("drop", mine[i].hidden)) if ok] for i in flex}
+        edits = []
+        for k in range(1, len(flex) + 1):
+            for idx in itertools.combinations(flex, k):
+                for choice in itertools.product(*(opts[i] for i in idx)):
+                    c = sum(cost[o] for o in choice)
+                    if c <= max_cost:
+                        edits.append((c, dict(zip(idx, choice))))
+        edits.sort(key=lambda e: e[0])
+        fix = None
+        for _, edit in edits:
+            cards = [None if edit.get(i) == "drop" else (q.alt if edit.get(i) == "alt" else q.card) for i, q in enumerate(mine)]
+            if cycle_feasible(cards, deck, om):
+                fix = edit
+                break
+        if fix is None:
+            notes.append(f"the {p} player's card sequence does not fit the card cycle and could not be repaired")
+            continue
+        drop = set()
+        for i, how in fix.items():
+            q = mine[i]
+            if how == "alt":
+                form = next((k for k in deck if base_key(k) == base_key(q.alt)), q.alt)  # keep the deck's evo / hero form
+                q.evidence.append(f"card-cycle check: {q.card} was impossible here, so the hand-slot reading ({form}) is used")
+                q.card, q.alt, q.confidence = form, None, min(q.confidence, 0.5)
+            else:
+                drop.add(id(q))
+        if drop:
+            out = [q for q in out if id(q) not in drop]
+        notes.append(f"{len(fix)} {p}-player play{'s' if len(fix) != 1 else ''} corrected so the sequence fits the card cycle")
+    return out, notes
+
+
+# ---- hero / champion abilities -----------------------------------------------------------------------------------
+# A replay doesn't show the ability button, but an ability costs elixir: a drop in a player's elixir bar that no card
+# play and no hand change explains is an ability press. It is credited to the player's ability cards already on the
+# field (played earlier); the simulator then fires whichever of them is ready.
+
+@dataclass
+class Ability:
+    player: str
+    video_t: float
+    game_s: float
+    cards: list[str]  # candidate source cards (deck keys)
+    drop: float  # elixir spent, as read from the bar
+
+
+def elixir_drops(times: list[float], elixir: list[float | None], min_drop: float = 0.7, win: float = 0.6) -> list[tuple[float, float]]:
+    """[(video time, size)] of sudden elixir decreases; single-frame glitches (text over the bar) are ignored."""
+    T = np.array(times, float)
+    E = np.array([np.nan if e is None else e for e in elixir], float)
+    # median of 5 removes one- and two-frame glitches without moving a real step
+    med = np.array([np.nanmedian(E[max(0, i - 2):i + 3]) if np.isfinite(E[max(0, i - 2):i + 3]).any() else np.nan for i in range(len(E))])
+    drop = np.full(len(E), np.nan)
+    for i in range(len(E)):
+        bef = med[(T >= T[i] - win) & (T < T[i])]
+        aft = med[(T > T[i]) & (T <= T[i] + win)]
+        bef, aft = bef[np.isfinite(bef)], aft[np.isfinite(aft)]
+        if len(bef) >= 2 and len(aft) >= 2:
+            drop[i] = float(np.max(bef) - np.min(aft))
+    out: list[tuple[float, float]] = []
+    i = 0
+    while i < len(E):
+        if np.isfinite(drop[i]) and drop[i] >= min_drop:
+            j = i
+            while j + 1 < len(E) and np.isfinite(drop[j + 1]) and drop[j + 1] >= min_drop:
+                j += 1
+            seg = drop[i:j + 1]
+            top = float(np.nanmax(seg))
+            near = [i + n for n, v in enumerate(seg) if np.isfinite(v) and v >= top - 0.05]
+            # the score is flat for +-win around a clean step: its middle is the step
+            out.append((float((T[near[0]] + T[near[-1]]) / 2), round(top, 2)))
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+def _hand_changes(sc: Scan, player: str) -> list[float]:
+    out = []
+    for s in (0, 1, 2, 3):
+        rr = runs(sc.hands[player][s], sc.times)
+        out += [sc.times[y[1]] for x, y in zip(rr, rr[1:]) if base_key(x[0]) != base_key(y[0])]
+    return sorted(out)
+
+
+def detect_abilities(sc: Scan, tm: TimeMap, plays: list[Play], ability_cards: dict, max_cost: float = 3.6) -> list[Ability]:
+    """ability_cards: player -> deck keys with a player-triggered ability (champions and heroes)."""
+    out: list[Ability] = []
+    elixir = getattr(sc, "elixir", None) or {}
+    clocks = getattr(sc, "clocks", None) or []
+    ok = [t for t, c in zip(sc.times, clocks) if c is not None]
+    lo, hi = (ok[0] + 1.0, ok[-1] - 1.0) if ok else (-1e9, 1e9)  # the bars empty / animate as the battle starts and ends
+    for p in PLAYERS:
+        cards = ability_cards.get(p) or []
+        if not cards or not elixir.get(p):
+            continue
+        mine = [q for q in plays if q.player == p]
+        changes = _hand_changes(sc, p)
+        for t, size in elixir_drops(sc.times, elixir[p]):
+            if size > max_cost or not lo <= t <= hi:
+                continue
+            if any(abs(q.video_t - t) <= 1.0 for q in mine):
+                continue
+            i = bisect.bisect_left(changes, t - 1.0)
+            if i < len(changes) and changes[i] <= t + 1.2:  # a card left the hand: a play the reader missed, not an ability
+                continue
+            on_field = [k for k in cards if any(q.card and base_key(q.card) == base_key(k) and q.video_t < t for q in mine)]
+            if on_field:
+                out.append(Ability(p, t, tm.game(t), on_field, size))
+    return out
 
 
 # ---- placement -------------------------------------------------------------------------------------------------

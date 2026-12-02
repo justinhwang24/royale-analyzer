@@ -19,15 +19,17 @@ from ..config import COMMAND_DELAY_TICKS
 from .encode import build_obs
 from .policy import Policy
 from .reconstruct import Decision, Reconstruction, reconstruct
-from .rollout import Candidate, run_candidates, summarize
+from .rollout import Candidate, run_many, summarize
 
-ANALYSIS_VERSION = 3
+ANALYSIS_VERSION = 6  # 6: towers forced to the video HP; 5: every play rated; 4: video sync check (fidelity.video_sync, decisions/moments 'synced')
 MISTAKE_HP = 400  # about one tower hit; smaller measured differences are reported but not called mistakes
 
 
 @dataclass
 class Settings:
-    max_moments: int = 8
+    max_moments: int = 8  # with all_plays: how many "you should have played here" waits to test as well
+    all_plays: bool = True  # rate every play, not only the ones the engine finds surprising
+    batch: int = 6  # decisions whose rollouts run together (bigger policy batches)
     k: int = 4
     horizon: int = 400
     top_alternatives: int = 4
@@ -82,6 +84,8 @@ def analyze(payload_text: str, side: int, policy: Policy, settings: Settings | N
     prog("reconstructing replay", 0.02)
     rec = reconstruct(payload_text, side)
     trust_until = rec.fidelity["first_dropped_tick"]
+    vs = rec.fidelity.get("video_sync") or {}
+    sync_until = int(vs["diverged_at_s"] * 20) if vs.get("diverged_at_s") is not None else None  # board differs from the video after this
     prog("running policy over every decision", 0.15)
     obs = [build_obs(d.snap, rec.names, rec.my_forms, [h for h in rec.history if h[0] <= d.d], d.hand_costs) for d in rec.decisions]
     outs = policy.infer(obs)
@@ -90,7 +94,7 @@ def analyze(payload_text: str, side: int, policy: Policy, settings: Settings | N
         ta = top_actions(rec, d, o)
         pa = actual_prob(d, o)
         trusted = trust_until is None or d.d < trust_until
-        row = {"d": d.d, "land": d.land, "kind": d.kind, "trusted": trusted, "actual": d.action, "p_actual": pa, "p_wait": o.p_wait,
+        row = {"d": d.d, "land": d.land, "kind": d.kind, "trusted": trusted, "synced": sync_until is None or d.d < sync_until, "actual": d.action, "p_actual": pa, "p_wait": o.p_wait,
                "top": ta[:3], "critic_raw": o.value, "elixir": d.snap["players"][0][0] / 1000, "hand": d.hand_names}
         dec_rows.append(row)
         if not trusted:
@@ -100,24 +104,38 @@ def analyze(payload_text: str, side: int, policy: Policy, settings: Settings | N
             surprise = 1.0 - (pa or 0.0) if pa is not None else 0.5
         else:
             surprise = (1.0 - o.p_wait) * 0.8
-        if surprise > 0.5 and (d.kind == "act" or ta):
+        if (st.all_plays and d.kind == "act") or (surprise > 0.5 and (d.kind == "act" or ta)):
             scored.append((surprise, d, o, row))
     scored.sort(key=lambda x: -x[0])
     chosen: list[tuple] = []
-    for item in scored:
-        if all(abs(item[1].d - c[1].d) >= st.min_gap_ticks for c in chosen):
-            chosen.append(item)
-        if len(chosen) >= st.max_moments:
-            break
+    if st.all_plays:
+        chosen = [x for x in scored if x[1].kind == "act"]
+        for item in (x for x in scored if x[1].kind != "act"):
+            if sum(c[1].kind != "act" for c in chosen) >= st.max_moments:
+                break
+            if all(abs(item[1].d - c[1].d) >= st.min_gap_ticks for c in chosen):
+                chosen.append(item)
+    else:
+        for item in scored:
+            if all(abs(item[1].d - c[1].d) >= st.min_gap_ticks for c in chosen):
+                chosen.append(item)
+            if len(chosen) >= st.max_moments:
+                break
     chosen.sort(key=lambda x: x[1].d)
     moments = []
     if chosen:
         prog("re-running reconstruction with simulator snapshots", 0.3)
         rec2 = reconstruct(payload_text, side, blob_ticks={c[1].d for c in chosen})
         by_d = {d.d: d for d in rec2.decisions}
+        import json as _json  # noqa: PLC0415
+
+        from . import simcompat  # noqa: PLC0415
+
+        rs = simcompat.royalesim()
+        SUB = rs.SUBTILE_PER_MILLITILE
+        jobs = []
         for mi, (surprise, d0, o, row) in enumerate(chosen):
             d = by_d[d0.d]
-            prog(f"rollouts for moment {mi + 1}/{len(chosen)} (t={d.d / 20:.1f}s)", 0.3 + 0.65 * mi / len(chosen))
             cands = []
             if d.action and d.action["type"] == "card":
                 a = d.action
@@ -130,27 +148,30 @@ def analyze(payload_text: str, side: int, policy: Policy, settings: Settings | N
             if cands[0].kind != "wait":
                 cands.append(Candidate("wait", "wait", policy_prob=o.p_wait))
             # legality gate: the simulator's own deploy check at the decision state, and the elixir mask
-            import json as _json  # noqa: PLC0415
-
-            from . import simcompat  # noqa: PLC0415
-
-            rs = simcompat.royalesim()
-            chk = simcompat.Battle(rec2.names)
-            chk.load(d.blob)
-            SUB = rs.SUBTILE_PER_MILLITILE
-            for a in top_actions(rec2, d, o, n=st.top_alternatives + 3):
-                if a["type"] == "card":
-                    key = ("card", a["slot"], tuple(a["cell"]))
-                    if key in seen or d.hand_costs[a["slot"]] * 1000 > d.snap["players"][0][0]:
-                        continue
-                    ok = rs.DEPLOY_REASONS[chk.check_deploy(0, a["slot"], (a["cell"][0] * 1000 + 500) * SUB, (a["cell"][1] * 1000 + 500) * SUB)] == "OK"
-                    if not ok:
-                        continue
-                    seen.add(key)
-                    cands.append(Candidate(f"alt{len(cands)}", "card", a["slot"], a["card"], tuple(a["cell"]), a["p"]))
-                if len(cands) >= st.top_alternatives + 2:
-                    break
-            out = run_candidates(rec2, d, cands, policy, k=st.k, horizon=st.horizon, seed=mi)
+            chk = simcompat.acquire(rec2.names)
+            try:
+                chk.load(d.blob)
+                for a in top_actions(rec2, d, o, n=st.top_alternatives + 3):
+                    if a["type"] == "card":
+                        key = ("card", a["slot"], tuple(a["cell"]))
+                        if key in seen or d.hand_costs[a["slot"]] * 1000 > d.snap["players"][0][0]:
+                            continue
+                        ok = rs.DEPLOY_REASONS[chk.check_deploy(0, a["slot"], (a["cell"][0] * 1000 + 500) * SUB, (a["cell"][1] * 1000 + 500) * SUB)] == "OK"
+                        if not ok:
+                            continue
+                        seen.add(key)
+                        cands.append(Candidate(f"alt{len(cands)}", "card", a["slot"], a["card"], tuple(a["cell"]), a["p"]))
+                    if len(cands) >= st.top_alternatives + 2:
+                        break
+            finally:
+                simcompat.release(chk, rec2.names)
+            jobs.append((d, cands, mi, surprise, o))
+        results = []
+        for bi in range(0, len(jobs), max(1, st.batch)):
+            grp = jobs[bi:bi + max(1, st.batch)]
+            prog(f"rollouts for plays {bi + 1}-{bi + len(grp)} of {len(jobs)}", 0.3 + 0.65 * bi / len(jobs))
+            results += run_many(rec2, [(d, cands, mi) for d, cands, mi, _, _ in grp], policy, k=st.k, horizon=st.horizon)
+        for (d, cands, mi, surprise, o), out in zip(jobs, results):
             summ = summarize(out, "actual")
             alts = []
             for c in cands:
@@ -171,7 +192,8 @@ def analyze(payload_text: str, side: int, policy: Policy, settings: Settings | N
                     verdict = "inaccuracy_unconfirmed"
             moments.append({"d": d.d, "land": d.land, "t": d.land / 20, "kind": "measured", "actual": next(a for a in alts if a["is_actual"]),
                             "recommended": ranked[0], "ranked": ranked, "verdict": verdict, "gap_hp": gap,
-                            "engine_surprise": surprise, "p_wait": o.p_wait, "n_rollouts": st.k, "horizon_s": st.horizon / 20})
+                            "engine_surprise": surprise, "p_wait": o.p_wait, "n_rollouts": st.k, "horizon_s": st.horizon / 20,
+                            "synced": sync_until is None or d.d < sync_until})
     prog("summarising", 0.97)
     frames = rec.frames
     series = []

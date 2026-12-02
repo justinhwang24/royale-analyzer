@@ -54,12 +54,18 @@ export interface Alt {
 export interface Moment {
   d: number; land: number; t: number; kind: string; actual: Alt; recommended: Alt; ranked: Alt[]; verdict: string; gap_hp: number;
   engine_surprise: number; p_wait: number; n_rollouts: number; horizon_s: number;
+  /** false once the simulation no longer matches the recording (video reviews) */
+  synced?: boolean;
 }
 export interface Fidelity {
   grade: "exact" | "partial" | "diverged"; plays_planned: number[]; plays_reproduced: number[]; sequence_matches: boolean; plays_missing: number;
   dropped: { tick: number; team: number; kind: string; card: string | null }[]; first_dropped_tick: number | null; crowns_match_real: boolean;
   notes: string[]; deal_is_inferred: boolean; stats: Record<string, number>;
+  /** video reviews: simulated vs real (read from the recording) tower HP */
+  video_sync?: { checked: number; samples: number; diverged_at_s: number | null; matched_until_s: number | null;
+    first_difference?: { tower: string; real_hp: number; sim_hp: number } } | null;
 }
+export interface Decision { d: number; land: number; kind: string; trusted: boolean; actual: { type: string; card?: string | null } | null; top: { card?: string | null }[] }
 export interface Play { tick: number; team: number; type: string; card: string; form: number; x: number | null; y: number | null }
 export interface Analysis {
   version: number; tag: string; side: number; mirrored: boolean; elapsed_s: number;
@@ -67,7 +73,7 @@ export interface Analysis {
   fidelity: Fidelity; result: { sim_crowns: number[]; real_crowns: number[]; sim_tower_hp: number[]; real_tower_hp: number[]; end_tick: number };
   decks: string[][]; frames: Frame[]; plays: Play[];
   series: { tick: number; own_hp: number; opp_hp: number; balance: number; own_elixir: number; opp_elixir: number }[];
-  critic: { tick: number; critic_raw: number }[]; moments: Moment[];
+  critic: { tick: number; critic_raw: number }[]; moments: Moment[]; decisions?: Decision[];
   summary: {
     measured: { moments_evaluated: number; mistakes: number; blunders: number; total_gap_hp: number; final_tower_hp: number[]; plays: number[] };
     policy: { decisions_with_play: number; same_card_as_engine_top1: number };

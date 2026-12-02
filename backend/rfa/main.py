@@ -38,6 +38,7 @@ class ParquetBody(BaseModel):
 class AnalyzeBody(BaseModel):
     side: int = 0
     max_moments: int = 8
+    all_plays: bool = True  # rate every play (max_moments then caps the extra "should have played" waits)
     k: int = 4
     horizon: int = 400
     force: bool = False
@@ -50,7 +51,7 @@ class LinkBody(BaseModel):
 class VideoReviewBody(BaseModel):
     name: str
     side: int = 0  # 0 = the bottom player on screen, 1 = the top player
-    level: int = 15
+    level: int | None = None  # None: read each player's level from their towers
     force: bool = False
 
 
@@ -179,7 +180,8 @@ def create_app(settings: Settings | None = None, db: DB | None = None, client: C
         return {"file": v.get("file"), "anchors": v.get("anchors") or [], "layout": v.get("layout") or {}}
 
     def _settings_dict(b: AnalyzeBody) -> dict:
-        return {"max_moments": min(max(b.max_moments, 0), 20), "k": min(max(b.k, 1), 12), "horizon": min(max(b.horizon, 100), 1200)}
+        return {"max_moments": min(max(b.max_moments, 0), 20), "all_plays": bool(b.all_plays), "k": min(max(b.k, 1), 12),
+                "horizon": min(max(b.horizon, 100), 1200)}
 
     @app.post("/api/replays/{rid}/analyze")
     def analyze(rid: int, body: AnalyzeBody):
@@ -292,7 +294,7 @@ def create_app(settings: Settings | None = None, db: DB | None = None, client: C
             raise HTTPException(404, f"video not found in {video_dir}")
         if body.side not in (0, 1):
             raise HTTPException(422, "side must be 0 (bottom player) or 1 (top player)")
-        level = min(max(body.level, 1), 16)
+        level = None if body.level is None else min(max(body.level, 1), 16)
 
         def work(progress):
             from .video.pipeline import video_to_replay  # noqa: PLC0415
@@ -329,8 +331,8 @@ def create_app(settings: Settings | None = None, db: DB | None = None, client: C
         return {"replay_id": rid, "side": side, "job": jobs.submit(work), "summary": r["summary"]}
 
     @app.get("/api/replays/{rid}/analysis")
-    def analysis(rid: int, side: int = 0, k: int = 4, max_moments: int = 8, horizon: int = 400):
-        skey = json.dumps(_settings_dict(AnalyzeBody(side=side, k=k, max_moments=max_moments, horizon=horizon)), sort_keys=True)
+    def analysis(rid: int, side: int = 0, k: int = 4, max_moments: int = 8, horizon: int = 400, all_plays: bool = True):
+        skey = json.dumps(_settings_dict(AnalyzeBody(side=side, k=k, max_moments=max_moments, horizon=horizon, all_plays=all_plays)), sort_keys=True)
         res = store.get_analysis(rid, side, cfg.checkpoint.stem, analyze_mod.ANALYSIS_VERSION, skey)
         if not res:
             raise HTTPException(404, "no cached analysis for these settings; POST /analyze first")

@@ -16,7 +16,7 @@ export function Review({ onOpen }: { onOpen: Open }) {
   const [err, setErr] = useState<unknown>(null);
   const [busy, setBusy] = useState<Busy | null>(null);
   const [side, setSide] = useState(0);
-  const [level, setLevel] = useState(15);
+  const [level, setLevel] = useState<number | null>(null);  // null = read from the towers
   const [over, setOver] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -92,8 +92,8 @@ export function Review({ onOpen }: { onOpen: Open }) {
               <span className="dim small">You are</span>
               <div className="seg">{["bottom", "top"].map((s, i) => <button key={s} className={side === i ? "on" : ""} onClick={() => setSide(i)}>{s} player</button>)}</div>
             </div>
-            <label className="dim small" title="Card levels aren't visible in a recording. Both decks are simulated at this level.">
-              Card level <input type="number" min={1} max={16} value={level} onChange={e => setLevel(+e.target.value)} style={{ width: 58, marginLeft: 4 }} />
+            <label className="dim small" title="Each player's level is read from their Princess Towers' hit points. Type a number to simulate both decks at that level instead.">
+              Card level <input type="number" min={1} max={16} placeholder="auto" value={level ?? ""} onChange={e => setLevel(e.target.value === "" ? null : Math.min(16, Math.max(1, +e.target.value)))} style={{ width: 58, marginLeft: 4 }} />
             </label>
           </div>
           <div className="tips">

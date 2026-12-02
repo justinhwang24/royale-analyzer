@@ -83,3 +83,25 @@ def prefer_vendored_path() -> None:
     if p not in sys.path:
         sys.path.append(p)  # AFTER site-packages, like the converter
     os.environ.setdefault("RF_TABLE", RF_TABLE)
+
+
+# Building a Battle loads and validates the whole card catalogue (~0.15 s). Rollouts restore a snapshot into it right
+# away (Battle.load replaces the entire state), so finished battles are reused instead of rebuilt.
+_POOL: dict[tuple, list] = {}
+_POOL_LOCK = __import__("threading").Lock()
+
+
+def acquire(names: list[str]) -> Battle:
+    key = tuple(names)
+    with _POOL_LOCK:
+        free = _POOL.get(key)
+        if free:
+            return free.pop()
+    return Battle(names)
+
+
+def release(b: Battle, names: list[str]) -> None:
+    with _POOL_LOCK:
+        free = _POOL.setdefault(tuple(names), [])
+        if len(free) < 256:
+            free.append(b)

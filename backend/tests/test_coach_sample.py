@@ -129,7 +129,7 @@ def test_video_report_endpoints_and_screen_flip(tmp_path, monkeypatch):
     assert c.get(f"/api/replays/{other}/video").status_code == 404
 
     # bottom player of a recording = mirrored analysis frame -> columns flipped back to the screen; top player -> not flipped
-    skey = json.dumps({"max_moments": 8, "k": 4, "horizon": 400}, sort_keys=True)
+    skey = json.dumps({"max_moments": 8, "all_plays": True, "k": 4, "horizon": 400}, sort_keys=True)
     base = analysis([moment(400, alt("card", "Knight", [3, 8], True), alt("card", "Knight", [4, 8]))], [frame(400)])
     for side, mirrored in ((0, True), (1, False)):
         db.save_analysis(vid, side, cfg.checkpoint.stem, analyze_mod.ANALYSIS_VERSION, skey, {**base, "mirrored": mirrored})

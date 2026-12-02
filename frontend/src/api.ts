@@ -61,7 +61,7 @@ export const api = {
   coach: (id: number, side: number) => call<Coach>(`/api/replays/${id}/coach?side=${side}`),
   videos: () => call<VideoRow[]>("/api/videos"),
   uploadVideo: (f: File) => call<{ name: string; bytes: number }>(`/api/videos/upload?name=${encodeURIComponent(f.name)}`, { method: "POST", body: f }),
-  reviewVideo: (name: string, side: number, level: number) => post<{ job: string }>("/api/videos/review", { name, side, level }),
+  reviewVideo: (name: string, side: number, level: number | null) => post<{ job: string }>("/api/videos/review", { name, side, level }),
   reviewSample: () => post<{ replay_id: number; side: number; job: string | null }>("/api/sample/review", {}),
   /** Upload with progress (fetch cannot report upload progress). */
   uploadVideoProgress: (f: File, onProgress: (frac: number) => void) => new Promise<{ name: string; bytes: number }>((resolve, reject) => {
