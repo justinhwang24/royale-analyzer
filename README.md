@@ -3,6 +3,9 @@
 Local, Stockfish-style post-game review for Clash Royale: battle history from the official API, an interactive replay viewer,
 and move evaluation with the RoyaleFish 12M checkpoint and RoyaleSim rollouts. Read **[FEASIBILITY.md](FEASIBILITY.md)** first: it states what is and is not possible.
 
+**[Live demo](https://justinhwang24.github.io/royale-analyzer/)**: the real UI with a pre-computed coaching report for one anonymised sample game.
+The engine needs your machine, so upload and analysis only work when you run it locally.
+
 > **Important limits.** The official API gives battle *summaries*, not card placements, so your own battles (default `#2VP922YLP`) can be listed and summarised but not reviewed move-by-move.
 > Move-level review needs a replay JSON (`royaleapi-battle-replay.v1`) - e.g. the public IL_Replay_1115 research dataset (anonymised). Opening hands/seed are not in such replays and are inferred.
 > Engine numbers are **policy scores** or **simulator-measured tower-HP swings against a ghost opponent**, never win probabilities.
@@ -11,6 +14,8 @@ and move evaluation with the RoyaleFish 12M checkpoint and RoyaleSim rollouts. R
 ## Setup (macOS ARM64, tested; Linux should work)
 
 Prereqs: [uv](https://docs.astral.sh/uv/), Node 18+, the `vendor/` checkouts (RoyaleFish incl. `models/`, RoyaleSim, FirstLight_CR).
+They are git submodules: `git clone --recurse-submodules https://github.com/justinhwang24/royale-analyzer`
+(or `git submodule update --init` in an existing clone).
 
 ```bash
 scripts/setup.sh                 # venv (Python 3.12), deps, patched native_runner copy under build/, frontend build, model smoke test
@@ -81,3 +86,9 @@ scripts/             setup / run / dev / test / fetch_sample / build_native_runt
 * `B-general-12m-424k` was trained with a command-delay bug (RoyaleFish README); its recommendations under a real 1 s delay are out of distribution.
 * The upstream 16.635 `native_runner` patch disables card-table checksum checks; it is applied to a copy in `build/` only.
 * Licences: RoyaleFish/FirstLight Apache-2.0, RoyaleSim MIT; the replay dataset's own LICENSE applies. Not affiliated with Supercell.
+
+## Demo site
+`scripts/export_demo.py` writes one analysed sample game (by default the most faithful reconstruction) to `frontend/demo-public/demo/`, with
+local paths and your player tag scrubbed. It refuses video reviews, since those are your own recordings. `npm run build:demo` in `frontend/` builds the
+static site, and `.github/workflows/pages.yml` deploys it on every push to `main` that touches `frontend/`.
+

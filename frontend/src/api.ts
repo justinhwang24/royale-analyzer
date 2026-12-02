@@ -4,7 +4,34 @@ export class ApiFail extends Error {
   constructor(public code: string, message: string, public status: number) { super(message); }
 }
 
+/** Static GitHub Pages build (`npm run build:demo`): reads a pre-computed report from demo/ instead of the local backend. */
+export const DEMO = import.meta.env.VITE_DEMO === "1";
+export const REPO_URL = "https://github.com/justinhwang24/royale-analyzer";
+export const DEMO_MSG = "This is a static demo of a local app. The engine runs on your own machine: clone the repo and run scripts/run.sh to review your own games.";
+
+function demoFile(path: string): string | null {
+  const [p, q = ""] = path.split("?");
+  const side = /side=(\d)/.exec(q)?.[1] ?? "0";
+  if (p === "/api/health") return "demo/health.json";
+  if (p === "/api/replays") return "demo/replays.json";
+  let m = /^\/api\/replays\/(\d+)$/.exec(p);
+  if (m) return `demo/replay-${m[1]}.json`;
+  m = /^\/api\/replays\/(\d+)\/(analysis|coach)$/.exec(p);
+  if (m) return `demo/${m[2]}-${m[1]}-${side}.json`;
+  return null;
+}
+
+async function demoCall<T>(path: string, init?: RequestInit): Promise<T> {
+  if (path === "/api/videos") return [] as T;
+  const f = init?.method && init.method !== "GET" ? null : demoFile(path);
+  if (!f) throw new ApiFail("demo", DEMO_MSG, 0);
+  const r = await fetch(f);
+  if (!r.ok) throw new ApiFail("not_in_demo", "That report isn't included in the demo.", r.status);
+  return (await r.json()) as T;
+}
+
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  if (DEMO) return demoCall<T>(path, init);
   let r: Response;
   try { r = await fetch(path, init); } catch (e) { throw new ApiFail("network", `backend unreachable: ${String(e)}`, 0); }
   const body = await r.json().catch(() => null);
@@ -38,6 +65,7 @@ export const api = {
   reviewSample: () => post<{ replay_id: number; side: number; job: string | null }>("/api/sample/review", {}),
   /** Upload with progress (fetch cannot report upload progress). */
   uploadVideoProgress: (f: File, onProgress: (frac: number) => void) => new Promise<{ name: string; bytes: number }>((resolve, reject) => {
+    if (DEMO) { reject(new ApiFail("demo", DEMO_MSG, 0)); return; }
     const x = new XMLHttpRequest();
     x.open("POST", `/api/videos/upload?name=${encodeURIComponent(f.name)}`);
     x.upload.onprogress = e => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
@@ -65,4 +93,4 @@ export async function waitJob(id: string, onUpdate: (j: Job) => void): Promise<J
 
 export { cardKey } from "./cards";
 import { cardKey } from "./cards";
-export const cardImg = (name: string) => `/api/cards/image/${cardKey(name)}`;
+export const cardImg = (name: string) => DEMO ? `demo/cards/${cardKey(name)}.png` : `/api/cards/image/${cardKey(name)}`;

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, waitJob } from "../api";
+import { api, DEMO, DEMO_MSG, REPO_URL, waitJob } from "../api";
 import type { ReplayRow, VideoRow } from "../types";
 import { CardImg, ErrorBox } from "./Bits";
 
@@ -66,18 +66,25 @@ export function Review({ onOpen }: { onOpen: Open }) {
         <p>Drop in a recording of a Clash Royale replay. It reads both hands and every card placement, replays the game in a simulator, and tests the alternatives to find the plays that cost you towers.</p>
       </div>
 
+      {DEMO && <div className="banner info" style={{ display: "flex", gap: 14, alignItems: "center", justifyContent: "space-between" }}>
+        <span>{DEMO_MSG}</span>
+        <span style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+          {reviews[0] && <button className="gold" onClick={() => onOpen(reviews[0].id, reviews[0].analyses[0].side)}>Open the sample report</button>}
+          <a href={REPO_URL} target="_blank" rel="noreferrer"><button>View on GitHub</button></a>
+        </span>
+      </div>}
       <ErrorBox e={err} />
       {busy && <Progress b={busy} />}
 
       <div className="actions">
         <div className="action">
           <h2><span className="icon">🎬</span>Review your video</h2>
-          <div className={`drop ${over ? "over" : ""}`} onClick={() => !busy && fileRef.current?.click()}
+          <div className={`drop ${over ? "over" : ""} ${DEMO ? "disabled" : ""}`} onClick={() => !busy && !DEMO && fileRef.current?.click()}
             onDragOver={e => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
-            onDrop={e => { e.preventDefault(); setOver(false); if (!busy) void uploadAndReview(e.dataTransfer.files[0]); }}>
+            onDrop={e => { e.preventDefault(); setOver(false); if (!busy && !DEMO) void uploadAndReview(e.dataTransfer.files[0]); }}>
             <div className="big-ico">⬆</div>
-            <b>Drop a video here or click to choose one</b>
-            <span className="dim small">MP4 / MOV, portrait. Processed on this machine and never uploaded anywhere else.</span>
+            <b>{DEMO ? "Video review runs locally" : "Drop a video here or click to choose one"}</b>
+            <span className="dim small">{DEMO ? "Clone the repo and run it on your machine to review your own recordings." : "MP4 / MOV, portrait. Processed on this machine and never uploaded anywhere else."}</span>
             <input ref={fileRef} type="file" accept="video/*" hidden onChange={e => void uploadAndReview(e.target.files?.[0])} />
           </div>
           <div className="row" style={{ alignItems: "center", justifyContent: "space-between", gap: 10 }}>
@@ -109,8 +116,9 @@ export function Review({ onOpen }: { onOpen: Open }) {
           <h2><span className="icon">🎲</span>Try a sample game</h2>
           <div className="sample-art">⚔️</div>
           <p className="dim" style={{ margin: 0 }}>No recording handy? Pull a random top-ladder game from the stored replay dataset and get a coaching report for the player who lost.</p>
-          <button className="gold big" disabled={!!busy} onClick={() => void sample()}>Review a random game</button>
-          <span className="faint small">Takes about 2 minutes. Players are anonymised.</span>
+          {DEMO ? <button className="gold big" disabled={!reviews[0]} onClick={() => reviews[0] && onOpen(reviews[0].id, reviews[0].analyses[0].side)}>Open the sample report</button>
+            : <button className="gold big" disabled={!!busy} onClick={() => void sample()}>Review a random game</button>}
+          <span className="faint small">{DEMO ? "A real game from the public IL_Replay_1115 dataset, analysed locally. Players are anonymised." : "Takes about 2 minutes. Players are anonymised."}</span>
         </div>
       </div>
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "./api";
+import { api, DEMO } from "./api";
 import { Header } from "./components/Header";
 import { History } from "./components/History";
 import { Replays } from "./components/Replays";
@@ -23,7 +23,7 @@ export function App() {
   useEffect(() => {
     api.health().then(h => { setHealth(h); setTag(t => t || h.default_tag); }).catch(() => setTag(t => t || "#2VP922YLP"));
     const h = window.location.hash.slice(1);
-    if (h === "replays" || h === "history") setPage(h);
+    if (!DEMO && (h === "replays" || h === "history")) setPage(h);
   }, []);
 
   return (

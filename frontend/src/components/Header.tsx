@@ -1,6 +1,7 @@
+import { DEMO } from "../api";
 import type { Health } from "../types";
 
-const TABS: [string, string][] = [["review", "Review"], ["replays", "Replays"], ["history", "Battle log"]];
+const TABS: [string, string][] = DEMO ? [["review", "Home"]] : [["review", "Review"], ["replays", "Replays"], ["history", "Battle log"]];
 
 export function Header({ health, page, onPage, hasReport }: { health: Health | null; page: string; onPage: (p: string) => void; hasReport: boolean }) {
   const ready = health?.checkpoint_exists;
@@ -17,9 +18,10 @@ export function Header({ health, page, onPage, hasReport }: { health: Health | n
           {hasReport && <button className={page === "viewer" ? "active" : ""} onClick={() => onPage("viewer")}>Report</button>}
         </nav>
         <div className="status">
-          <span className={`chip ${!health ? "err" : ready ? "" : "err"}`} title={tip}>
-            <span className="dot" />{!health ? "offline" : ready ? "engine ready" : "engine missing"}
-          </span>
+          {DEMO ? <span className="chip warn" title="Pre-computed report; the engine runs locally"><span className="dot" />static demo</span>
+            : <span className={`chip ${!health ? "err" : ready ? "" : "err"}`} title={tip}>
+              <span className="dot" />{!health ? "offline" : ready ? "engine ready" : "engine missing"}
+            </span>}
         </div>
       </header>
       {health && !health.checkpoint_exists && (
