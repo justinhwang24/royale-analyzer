@@ -1,0 +1,9 @@
+[submodule "vendor/FirstLight_CR"]
+	path = vendor/FirstLight_CR
+	url = https://github.com/Jaasssoooonnnnn/FirstLight_CR
+[submodule "vendor/RoyaleFish"]
+	path = vendor/RoyaleFish
+	url = https://github.com/fabiospalla9-tech/RoyaleFish
+[submodule "vendor/RoyaleSim"]
+	path = vendor/RoyaleSim
+	url = https://github.com/RoyaleGym/RoyaleSim
